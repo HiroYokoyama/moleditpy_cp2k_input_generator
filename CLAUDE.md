@@ -8,6 +8,8 @@ Guidance for Claude Code working in this repository.
 (Quickstep) input file from the molecule open in the editor, a CIF file, or the
 CIF Viewer panel. Entry point `cp2k_input_generator/__init__.py`, dialog in
 `main_dialog.py`, the `&SECTION` tree and all text generation in `writer.py`.
+Also `cluster_link.py` (optional hand-off to the Job Manager plugin, found through the
+host's plugin list rather than imported; without it the button is not shown).
 
 ## Shared modules — do NOT edit them here
 
