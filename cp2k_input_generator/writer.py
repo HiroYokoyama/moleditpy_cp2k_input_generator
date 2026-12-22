@@ -73,7 +73,7 @@ _XC_KEYWORD = {
 _VDW_REFERENCE = {**_XC_KEYWORD, "BP": "BP86", "PADE (LDA)": None}
 
 # The elements CP2K's own data files hold each set for (BASIS_MOLOPT and GTH_POTENTIALS,
-# the same in 7.1 to 2025.1). A missing one stops CP2K.
+# the same in 7.1 to 2026.1). A missing one stops CP2K.
 _H_TO_RN = frozenset(SYMBOLS[:86])
 _LANTHANIDES = frozenset(SYMBOLS[56:71])  # La to Lu
 _MOLOPT_LIGHT = frozenset("H C N O F Si P S Cl".split())
@@ -350,13 +350,18 @@ def molecule_charge_warnings(mol, cell: Cell, settings: Dict) -> List[str]:
     hint = "Set it by hand or tick 'Read charge and multiplicity from the molecule' (DFT tab)."
     held = f"The {copies} copies of the molecule hold" if copies > 1 else "The molecule holds"
     messages = []
-    if charge != int(settings.get("charge", 0)):
-        messages.append(
-            f"{held} a formal charge of {charge:+d}, but CHARGE is "
-            f"{int(settings.get('charge', 0))}. {hint}"
-        )
-    # A drawing without radicals says nothing about the spin of O2 or a metal complex.
-    if multiplicity > 1 and multiplicity != int(settings.get("multiplicity", 1)):
+    typed = int(settings.get("charge", 0))
+    # A neutral drawing says nothing against a typed charge: an ion read from an XYZ
+    # file has no formal charges, and a neutral molecule may be ionised on purpose.
+    if charge and charge != typed:
+        messages.append(f"{held} a formal charge of {charge:+d}, but CHARGE is {typed}. {hint}")
+    # A drawing without radicals says nothing about the spin of O2 or a metal complex,
+    # and its radicals say nothing about another charge (NO drawn, NO+ calculated).
+    if (
+        multiplicity > 1
+        and charge == typed
+        and multiplicity != int(settings.get("multiplicity", 1))
+    ):
         messages.append(
             f"{held} {multiplicity - 1} unpaired electron(s), i.e. MULTIPLICITY {multiplicity} "
             f"when parallel, but MULTIPLICITY is {int(settings.get('multiplicity', 1))}. {hint}"

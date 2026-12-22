@@ -534,12 +534,16 @@ class Cp2kInputDialog(QDialog):
         return self.save_button.isEnabled()
 
     def changeEvent(self, event) -> None:  # noqa: N802 - Qt naming
-        """Look again for a structure when the user comes back to a dialog without one."""
+        """Look again when the user comes back to a dialog that has nothing to save.
+
+        Save is disabled then, so a molecule replaced in the meantime (or one that no
+        longer has the element the input was refused for) would not be noticed.
+        """
         super().changeEvent(event)
         if (
             event.type() == QEvent.Type.ActivationChange
             and self._last_settings is not None
-            and self._cell is None
+            and not self.save_button.isEnabled()
             and self.isActiveWindow()
         ):
             self.update_preview()

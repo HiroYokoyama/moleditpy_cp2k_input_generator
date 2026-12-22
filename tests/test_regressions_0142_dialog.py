@@ -172,6 +172,17 @@ def test_a_dialog_without_a_structure_looks_again_when_activated(open_dialog, mo
     assert dlg.save_button.isEnabled()
 
 
+def test_a_refused_input_is_looked_at_again_when_activated(open_dialog, monkeypatch):
+    """The refusal can depend on the molecule, which the user has replaced since."""
+    dlg, host = open_dialog(_molecule(_Atom("Au"), _Atom("Cl")), vdw="DFT-D2")
+    assert "DFT-D2" in dlg.preview.toPlainText() and not dlg.save_button.isEnabled()
+    host.molecule = _hydroxide()
+    monkeypatch.setattr(dlg, "isActiveWindow", lambda: True)
+    dlg.changeEvent(QEvent(QEvent.Type.ActivationChange))
+    assert dlg.save_button.isEnabled()
+    assert "&KIND O" in dlg.preview.toPlainText()
+
+
 # -- charge and multiplicity ----------------------------------------------------------
 
 

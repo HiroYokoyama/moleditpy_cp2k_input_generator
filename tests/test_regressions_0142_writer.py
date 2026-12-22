@@ -323,6 +323,17 @@ def test_unpaired_electrons_of_the_molecule_are_flagged():
     assert writer.molecule_charge_warnings(oxygen, cm.molecule_to_cell(oxygen), {"multiplicity": 3}) == []
 
 
+def test_a_charge_typed_for_a_neutral_drawing_is_not_questioned():
+    """An ion from an XYZ file has no formal charges; a molecule may be ionised on purpose."""
+    water = _molecule(_Atom("O"), _Atom("H"), _Atom("H"))
+    cell = cm.molecule_to_cell(water)
+    assert writer.molecule_charge_warnings(water, cell, {"charge": 1, "multiplicity": 2}) == []
+    nitric_oxide = _molecule(_Atom("N", 0, 1), _Atom("O"))
+    cell = cm.molecule_to_cell(nitric_oxide)
+    assert writer.molecule_charge_warnings(nitric_oxide, cell, {"charge": 1}) == []
+    assert "MULTIPLICITY 2" in writer.molecule_charge_warnings(nitric_oxide, cell, {})[0]
+
+
 # -- text -------------------------------------------------------------------------
 
 
