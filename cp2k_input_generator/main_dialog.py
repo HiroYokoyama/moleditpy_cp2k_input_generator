@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,12 +17,14 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -30,13 +33,30 @@ from PySide6.QtWidgets import (
 
 from . import PLUGIN_NAME, PLUGIN_VERSION
 from . import cluster_link, writer
-from .cell_model import molecule_charge_and_multiplicity
-from .structure_panel import accept_drop_as_copy, SOURCE_MOLECULE, StructurePanel, dropped_cif_path
+from .structure_panel import (
+    SOURCE_CIF,
+    SOURCE_VIEWER,
+    StructurePanel,
+    accept_drop_as_copy,
+    dropped_cif_path,
+)
+
+
+def _scrolled(widget: QWidget) -> QScrollArea:
+    """A tab page that scrolls instead of forcing the dialog taller than the screen."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setWidget(widget)
+    return area
 
 
 class Cp2kInputDialog(QDialog):
     _saved_path: Optional[str] = None  # the last file written
     _saved_content: Optional[str] = None  # what was written there
+    _cell = None  # the cell in the preview, None while there is none
+    _last_settings: Optional[dict] = None  # of the last refresh, None after a load
+    _auto_crystal = False  # the automatic charge has already set 0 / 1 for a crystal
 
     def __init__(
         self,
@@ -56,7 +76,6 @@ class Cp2kInputDialog(QDialog):
         self.context = context
         self.setAcceptDrops(True)
         self._updating = False
-        self._cell = None
         self._get_molecule = get_molecule
 
         layout = QVBoxLayout(self)
@@ -73,7 +92,7 @@ class Cp2kInputDialog(QDialog):
         structure_layout.addStretch(1)
         self.tabs.addTab(structure_tab, "Structure")
 
-        self.tabs.addTab(self._build_dft_tab(), "DFT")
+        self.tabs.addTab(_scrolled(self._build_dft_tab()), "DFT")
         self.tabs.addTab(self._build_scf_tab(), "SCF")
         self.tabs.addTab(self._build_motion_tab(), "Motion")
 
@@ -159,10 +178,10 @@ class Cp2kInputDialog(QDialog):
         self.potential_file_edit = QLineEdit()
         dft_form.addRow("POTENTIAL_FILE_NAME:", self.potential_file_edit)
         self.charge_spin = QSpinBox()
-        self.charge_spin.setRange(-20, 20)
+        self.charge_spin.setRange(-200, 200)
         dft_form.addRow("CHARGE:", self.charge_spin)
         self.multiplicity_spin = QSpinBox()
-        self.multiplicity_spin.setRange(1, 20)
+        self.multiplicity_spin.setRange(1, 1000)
         dft_form.addRow("MULTIPLICITY:", self.multiplicity_spin)
         self.uks_check = QCheckBox("UKS (unrestricted)")
         dft_form.addRow("", self.uks_check)
@@ -210,6 +229,12 @@ class Cp2kInputDialog(QDialog):
             "VASP's KSPACING and pymatgen include 2\u03c0, so their 0.2 is about 0.032 here."
         )
         kpoint_form.addRow("Automatic spacing:", self.kspacing_spin)
+        self.slab_kpoint_check = QCheckBox("For a slab, force the third k-point to 1")
+        self.slab_kpoint_check.setToolTip(
+            "Applies to a cell with 5 A or more of empty space along c.\n"
+            "Untick it for a layered or porous bulk crystal."
+        )
+        kpoint_form.addRow("", self.slab_kpoint_check)
         outer.addWidget(kpoint_box)
 
         extra_box = QGroupBox("Additional &DFT lines")
@@ -238,6 +263,7 @@ class Cp2kInputDialog(QDialog):
             widget.valueChanged.connect(self.update_preview)
         self.uks_check.toggled.connect(self.update_preview)
         self.auto_charge_check.toggled.connect(self.update_preview)
+        self.slab_kpoint_check.toggled.connect(self.update_preview)
         self.extra_edit.textChanged.connect(self.update_preview)
         return tab
 
@@ -305,6 +331,7 @@ class Cp2kInputDialog(QDialog):
         self.md_steps_spin.setRange(1, 10000000)
         md_form.addRow("STEPS:", self.md_steps_spin)
         self.timestep_spin = QDoubleSpinBox()
+        self.timestep_spin.setDecimals(4)
         self.timestep_spin.setRange(0.01, 100.0)
         self.timestep_spin.setSingleStep(0.1)
         self.timestep_spin.setSuffix(" fs")
@@ -351,6 +378,7 @@ class Cp2kInputDialog(QDialog):
 
     def apply_settings(self, settings) -> None:
         settings = {**writer.default_settings(), **(settings or {})}
+        self._last_settings = None  # loading is not an edit
         self._updating = True
         try:
             self.project_edit.setText(str(settings.get("project", "cp2k")))
@@ -371,6 +399,7 @@ class Cp2kInputDialog(QDialog):
             for spin, value in zip(self.kmesh_spins, settings.get("kmesh", [4, 4, 4])):
                 spin.setValue(max(1, int(value)))
             self.kspacing_spin.setValue(float(settings.get("kspacing", 0.03)))
+            self.slab_kpoint_check.setChecked(bool(settings.get("slab_kpoints_c1", True)))
             self.extra_edit.setPlainText(str(settings.get("extra_dft", "") or ""))
 
             self.solver_combo.setCurrentText(settings.get("scf_solver", writer.SCF_SOLVERS[0]))
@@ -391,6 +420,8 @@ class Cp2kInputDialog(QDialog):
             self.periodic_combo.setCurrentText(settings.get("periodic", "XYZ"))
             self.scaled_check.setChecked(bool(settings.get("scaled_coordinates", True)))
             self.structure_panel.apply_settings(settings)
+            # A multiplicity stored for a crystal was typed there, so it is kept.
+            self._auto_crystal = self.auto_charge_check.isChecked() and self._is_crystal()
         finally:
             self._updating = False
         self.update_preview()
@@ -414,16 +445,17 @@ class Cp2kInputDialog(QDialog):
             "kpoint_mode": self.kmode_combo.currentText(),
             "kmesh": [spin.value() for spin in self.kmesh_spins],
             "kspacing": self.kspacing_spin.value(),
+            "slab_kpoints_c1": self.slab_kpoint_check.isChecked(),
             "extra_dft": self.extra_edit.toPlainText(),
             "scf_solver": self.solver_combo.currentText(),
-            "eps_scf": _to_float(self.eps_scf_edit.text(), 1e-6),
+            "eps_scf": _number_or_text(self.eps_scf_edit),
             "max_scf": self.max_scf_spin.value(),
             "outer_scf": self.outer_scf_check.isChecked(),
-            "eps_default": _to_float(self.eps_default_edit.text(), 1e-12),
+            "eps_default": _number_or_text(self.eps_default_edit),
             "added_mos": self.added_mos_spin.value(),
             "smear_temperature": self.smear_temp_spin.value(),
             "max_iter": self.max_iter_spin.value(),
-            "max_force": _to_float(self.max_force_edit.text(), 4.5e-4),
+            "max_force": _number_or_text(self.max_force_edit),
             "md_steps": self.md_steps_spin.value(),
             "timestep": self.timestep_spin.value(),
             "temperature": self.temperature_spin.value(),
@@ -439,10 +471,18 @@ class Cp2kInputDialog(QDialog):
     def update_preview(self, *_args) -> None:
         if self._updating:
             return
+        try:
+            self._cell = self.structure_panel.build_cell()
+            error = ""
+        except (ValueError, OSError) as exc:
+            self._cell = None
+            error = str(exc)
         self._apply_auto_charge()
         settings = self.read_settings()
         self.persistent_settings.update(settings)
-        if self.mark_modified is not None:
+        edited = self._last_settings is not None and settings != self._last_settings
+        self._last_settings = settings
+        if edited and self.mark_modified is not None:
             try:
                 self.mark_modified()
             except Exception:  # pragma: no cover - host API guard
@@ -453,17 +493,20 @@ class Cp2kInputDialog(QDialog):
         self.added_mos_spin.setEnabled(not is_ot)
         self.smear_temp_spin.setEnabled(not is_ot)
 
-        try:
-            self._cell = self.structure_panel.build_cell()
-        except (ValueError, OSError) as exc:
-            self._cell = None
-            self.structure_panel.refresh_summary(error=str(exc))
+        if self._cell is None:
+            self.structure_panel.refresh_summary(error=error)
             self.kind_label.setText("-")
-            self.preview.setPlainText(f"# {exc}")
+            self.preview.setPlainText(f"# {error}")
             self._show_warnings([])
             self.save_button.setEnabled(False)
             return
 
+        # Before refresh_summary: it draws the cell, which replaces the host's molecule.
+        warnings = writer.validate(self._cell, settings)
+        if not self._is_crystal():
+            warnings += writer.molecule_charge_warnings(
+                self._source_molecule(), self._cell, settings
+            )
         self.structure_panel.refresh_summary(self._cell)
         self.kind_label.setText(
             "<br>".join(
@@ -471,29 +514,87 @@ class Cp2kInputDialog(QDialog):
                 for element, basis, potential in writer.kind_summary(self._cell, settings)
             )
         )
+        self._show_warnings(warnings)
         try:
             content = writer.build_input(self._cell, settings)
         except ValueError as exc:
             self.preview.setPlainText(f"# Invalid input: {exc}")
-            self._show_warnings(writer.validate(self._cell, settings))
             self.save_button.setEnabled(False)
             return
         self.preview.setPlainText(content)
-        self._show_warnings(writer.validate(self._cell, settings))
         self.save_button.setEnabled(True)
 
+    def _refresh(self) -> bool:
+        """Rebuild from the molecule as it is now. False when nothing valid came out.
+
+        Nothing tells the dialog that the molecule was edited, so whatever leaves the
+        dialog (file, clipboard) is rebuilt first.
+        """
+        self.update_preview()
+        return self.save_button.isEnabled()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Look again for a structure when the user comes back to a dialog without one."""
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self._last_settings is not None
+            and self._cell is None
+            and self.isActiveWindow()
+        ):
+            self.update_preview()
+
+    def forget_molecule(self) -> None:
+        """Another document is being opened: drop the old molecule, rebuild afterwards.
+
+        The host calls the plugins before it restores the molecule, so the rebuild has
+        to wait until it is done.
+        """
+        panel = self.structure_panel
+        if hasattr(panel, "forget_source_molecule"):
+            panel.forget_source_molecule()
+        else:  # shared module 1.5.0
+            panel._source_molecule_snapshot = None
+        QTimer.singleShot(0, self._refresh_after_load)
+
+    def _refresh_after_load(self) -> None:
+        try:
+            if self.isVisible():
+                self._last_settings = None  # loading is not an edit
+                self.update_preview()
+        except RuntimeError:  # pragma: no cover - deleted in the meantime
+            pass
+
+    def _source_molecule(self):
+        """The molecule the cell is built from; the host's may be a 3D preview of the cell."""
+        panel = self.structure_panel
+        if hasattr(panel, "source_molecule"):
+            return panel.source_molecule()
+        return panel._source_molecule()  # shared module 1.5.0
+
+    def _is_crystal(self) -> bool:
+        return self.structure_panel.source_combo.currentText() in (SOURCE_CIF, SOURCE_VIEWER)
+
     def _apply_auto_charge(self) -> None:
-        if not self.auto_charge_check.isChecked() or self._get_molecule is None:
+        if not self.auto_charge_check.isChecked():
+            self._auto_crystal = False
             return
-        # The molecule open in MoleditPy only describes a cell boxed from it.
-        # For a CIF its charge and spin belong to something else
-        # entirely, so a crystal is written neutral rather than keeping
-        # whatever the molecule last put in the box.
-        if self.structure_panel.source_combo.currentText() != SOURCE_MOLECULE:
+        # The open molecule says nothing about a CIF, so a crystal starts neutral rather
+        # than with whatever the molecule last put in the box. Only once: what the user
+        # types for the crystal afterwards stays.
+        if self._is_crystal():
+            if self._auto_crystal:
+                return
+            self._auto_crystal = True
             charge, multiplicity = 0, 1
         else:
+            self._auto_crystal = False
+            if self._cell is None:
+                return
             try:
-                charge, multiplicity = molecule_charge_and_multiplicity(self._get_molecule())
+                charge, multiplicity = writer.cell_charge_and_multiplicity(
+                    self._source_molecule(), self._cell
+                )
             except (ValueError, AttributeError, TypeError):
                 return
         blocked = self._updating
@@ -514,6 +615,9 @@ class Cp2kInputDialog(QDialog):
         self.warning_label.setVisible(True)
 
     def copy_preview(self) -> None:
+        if not self._refresh():
+            QMessageBox.warning(self, PLUGIN_NAME, self.preview.toPlainText())
+            return
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self.preview.toPlainText())
@@ -532,7 +636,8 @@ class Cp2kInputDialog(QDialog):
 
     def submit_to_cluster(self) -> None:
         """Hand the written input to Job Manager. Writes it first when needed."""
-        path = self._saved_path if self._saved_is_current() else self._write_input(announce=False)
+        current = self._refresh() and self._saved_is_current()
+        path = self._saved_path if current else self._write_input(announce=False)
         if path is None:
             return  # nothing valid to write, or the save was cancelled
         name = os.path.splitext(os.path.basename(path))[0]
@@ -548,6 +653,7 @@ class Cp2kInputDialog(QDialog):
 
     def _write_input(self, announce: bool) -> Optional[str]:
         """Ask for a file name and write the input. The path, or None if nothing was written."""
+        self._refresh()
         if self._cell is None:
             QMessageBox.warning(self, "CP2K Input Generator", "There is no valid structure to write.")
             return None
@@ -577,6 +683,13 @@ class Cp2kInputDialog(QDialog):
 
 def _to_float(text, default):
     try:
-        return float(str(text))
+        number = writer.parse_number(text)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
+
+
+def _number_or_text(edit: QLineEdit):
+    """The number typed, else the text itself, which the writer refuses by name."""
+    text = edit.text().strip()
+    return _to_float(text, text)

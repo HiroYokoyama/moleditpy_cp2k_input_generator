@@ -159,6 +159,12 @@ def test_load_handler_pushes_into_an_open_dialog(context):
     applied = {}
 
     class _Dialog:
+        def isVisible(self):
+            return True
+
+        def forget_molecule(self):
+            pass
+
         def apply_settings(self, settings):
             applied.update(settings)
 
