@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
 
 from .cell_model import (
     Cell,
     kpoint_mesh_from_density,
+    lattice_parameters,
+    molecule_charge_and_multiplicity,
     reciprocal_lengths,
     looks_like_slab,
     sorted_by_species,
     structure_warnings,
+    vacuum_gap,
 )
+from .elements import SYMBOLS, atomic_number
 
 RUN_TYPES = (
     "ENERGY_FORCE (single point)",
@@ -39,8 +47,9 @@ PERIODICITY = ("XYZ", "XY", "XZ", "YZ", "X", "Y", "Z", "NONE")
 
 KPOINT_MODES = ("Gamma point only", "Monkhorst-Pack mesh", "Automatic (spacing)")
 
-# GTH_POTENTIALS lists every entry under a functional alias (e.g. "GTH-PBE"),
-# so the alias is always valid and avoids guessing per-element valence counts.
+# GTH_POTENTIALS lists its entries under a functional alias (e.g. "GTH-PBE"), which
+# avoids guessing per-element valence counts. Not every alias covers every element:
+# see _POTENTIAL_ELEMENTS.
 _POTENTIAL_BY_FUNCTIONAL = {
     "PBE": "GTH-PBE",
     "BLYP": "GTH-BLYP",
@@ -58,6 +67,43 @@ _XC_KEYWORD = {
     "PBE0": "PBE0",
     "B3LYP": "B3LYP",
 }
+
+# REFERENCE_FUNCTIONAL has its own names: the D2/D3 tables know BP only as BP86 and
+# have no entry for PADE (LDA) at all.
+_VDW_REFERENCE = {**_XC_KEYWORD, "BP": "BP86", "PADE (LDA)": None}
+
+# The elements CP2K's own data files hold each set for (BASIS_MOLOPT and GTH_POTENTIALS,
+# the same in 7.1 to 2025.1). A missing one stops CP2K.
+_H_TO_RN = frozenset(SYMBOLS[:86])
+_LANTHANIDES = frozenset(SYMBOLS[56:71])  # La to Lu
+_MOLOPT_LIGHT = frozenset("H C N O F Si P S Cl".split())
+_BASIS_ELEMENTS = {
+    "DZVP-MOLOPT-SR-GTH": _H_TO_RN - _LANTHANIDES,
+    "SZV-MOLOPT-SR-GTH": _H_TO_RN - _LANTHANIDES,
+    "DZVP-MOLOPT-GTH": _MOLOPT_LIGHT,
+    "TZVP-MOLOPT-GTH": _MOLOPT_LIGHT,
+    "TZV2P-MOLOPT-GTH": _MOLOPT_LIGHT,
+}
+_H_TO_KR = frozenset(SYMBOLS[:36])
+_POTENTIAL_ELEMENTS = {
+    "GTH-PBE": _H_TO_RN,
+    "GTH-PADE": _H_TO_RN,
+    "GTH-BLYP": _H_TO_KR | frozenset("Sr Y Zr Mo Ru Rh Pd Ag In Sb Te I Ba Ce Gd W Au Bi".split()),
+    "GTH-BP": _H_TO_KR | frozenset("Zr Ru Te Cs".split()),
+}
+
+#: Elements that usually carry a moment; UKS alone does not start one.
+_MAGNETIC = frozenset("Cr Mn Fe Co Ni Eu Gd Tb Dy Ho Er Tm".split())
+
+#: Numbers typed as text: (settings key, CP2K keyword).
+_POSITIVE_NUMBERS = (
+    ("eps_scf", "EPS_SCF"),
+    ("eps_default", "EPS_DEFAULT"),
+    ("max_force", "MAX_FORCE"),
+)
+
+#: Empty space along an axis, in Angstrom, that counts as vacuum (as in looks_like_slab).
+_VACUUM = 5.0
 
 # The XC_FUNCTIONAL shortcut only supplies the DFT part of a hybrid; the manual
 # is explicit that the exact-exchange parameters "are not set automatically",
@@ -186,6 +232,150 @@ def _run_type(settings: Dict) -> str:
     return str(settings.get("run_type", RUN_TYPES[0])).split()[0]
 
 
+def _periodic(settings: Dict) -> str:
+    return str(settings.get("periodic", "XYZ")).upper()
+
+
+def _uses_ot(settings: Dict) -> bool:
+    return str(settings.get("scf_solver", SCF_SOLVERS[0])).startswith("OT")
+
+
+def _project_name(settings: Dict) -> str:
+    """PROJECT takes one word: CP2K stops at a blank or an empty value."""
+    return "_".join(str(settings.get("project") or "").split()) or "cp2k"
+
+
+def parse_number(value) -> float:
+    """float() that also reads the Fortran exponent CP2K users type (1.0D-8)."""
+    return float(str(value).lower().replace("d", "e"))
+
+
+# --------------------------------------------------------------------------
+# cell geometry
+# --------------------------------------------------------------------------
+
+
+def _gap_along(cell: Cell, axis: int) -> float:
+    """Empty space across the faces that lattice vector ``axis`` connects, in Angstrom."""
+    order = [(axis + 1) % 3, (axis + 2) % 3, axis]
+    return vacuum_gap(replace(cell, lattice=np.asarray(cell.lattice, dtype=float)[order]))
+
+
+def _open_axes(cell: Cell) -> List[int]:
+    return [axis for axis in range(3) if _gap_along(cell, axis) >= _VACUUM]
+
+
+def _is_orthorhombic(cell: Cell) -> bool:
+    """CP2K's own test, a diagonal matrix, on the ten decimals written to &CELL."""
+    lattice = np.round(np.asarray(cell.lattice, dtype=float), 10)
+    return not np.any(lattice - np.diag(np.diag(lattice)))
+
+
+def _hexagonal_axes(cell: Cell) -> List[int]:
+    """Axes that form a pair of equal length at 60 or 120 degrees.
+
+    Hexagonal layers have one such pair, the primitive fcc cell has them all.
+    """
+    try:
+        lengths, (alpha, beta, gamma) = lattice_parameters(cell.lattice)
+    except ValueError:
+        return []
+    axes = set()
+    for i, j, angle in ((1, 2, alpha), (0, 2, beta), (0, 1, gamma)):
+        equal = abs(lengths[i] - lengths[j]) < 0.01 * lengths[i]
+        if equal and min(abs(angle - 60.0), abs(angle - 120.0)) < 0.5:
+            axes.update((i, j))
+    return sorted(axes)
+
+
+def _is_boxed_molecule(cell: Cell) -> bool:
+    return cell.source == "molecule" or len(_open_axes(cell)) == 3
+
+
+def _keeps_vacuum(cell: Cell, settings: Dict) -> bool:
+    """True when CELL_OPT must not touch c, because it holds a slab's vacuum."""
+    return (
+        _run_type(settings) == "CELL_OPT"
+        and _periodic(settings) in ("XYZ", "XY")
+        and looks_like_slab(cell, _VACUUM)
+        and not _is_boxed_molecule(cell)
+    )
+
+
+def _axis_names(axes: Sequence[int]) -> str:
+    names = ["abc"[axis] for axis in axes]
+    return " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+
+
+# --------------------------------------------------------------------------
+# charge and spin
+# --------------------------------------------------------------------------
+
+
+def cell_charge_and_multiplicity(mol, cell: Cell) -> Tuple[int, int]:
+    """Formal charge and multiplicity of the molecule ``cell`` was built from.
+
+    Counted over the atoms of the cell, so a supercell holds the charge of every
+    copy. The unpaired electrons of the copies are added up too, i.e. taken as
+    parallel: copies * (M - 1) + 1.
+    """
+    if mol is None:
+        raise ValueError("No molecule is loaded.")
+    indices = [atom.source_index for atom in cell.atoms]
+    if any(index is None or index >= mol.GetNumAtoms() for index in indices):
+        raise ValueError("The cell was not built from this molecule.")
+    return molecule_charge_and_multiplicity(
+        SimpleNamespace(
+            GetNumAtoms=lambda: len(indices),
+            GetAtomWithIdx=lambda i: mol.GetAtomWithIdx(indices[i]),
+        )
+    )
+
+
+def molecule_charge_warnings(mol, cell: Cell, settings: Dict) -> List[str]:
+    """CHARGE / MULTIPLICITY checked against the molecule the cell was built from."""
+    try:
+        charge, multiplicity = cell_charge_and_multiplicity(mol, cell)
+    except (ValueError, AttributeError, TypeError):
+        return []
+    copies = len(cell.atoms) // max(1, len({atom.source_index for atom in cell.atoms}))
+    if settings.get("auto_charge"):
+        if copies > 1 and multiplicity > 1:
+            return [
+                f"MULTIPLICITY {multiplicity} takes the unpaired electrons of all {copies} copies "
+                "of the molecule as parallel (ferromagnetic). Turn the automatic reading off "
+                "and set another value if they should couple differently."
+            ]
+        return []
+    hint = "Set it by hand or tick 'Read charge and multiplicity from the molecule' (DFT tab)."
+    held = f"The {copies} copies of the molecule hold" if copies > 1 else "The molecule holds"
+    messages = []
+    if charge != int(settings.get("charge", 0)):
+        messages.append(
+            f"{held} a formal charge of {charge:+d}, but CHARGE is "
+            f"{int(settings.get('charge', 0))}. {hint}"
+        )
+    # A drawing without radicals says nothing about the spin of O2 or a metal complex.
+    if multiplicity > 1 and multiplicity != int(settings.get("multiplicity", 1)):
+        messages.append(
+            f"{held} {multiplicity - 1} unpaired electron(s), i.e. MULTIPLICITY {multiplicity} "
+            f"when parallel, but MULTIPLICITY is {int(settings.get('multiplicity', 1))}. {hint}"
+        )
+    return messages
+
+
+def _electrons(cell: Cell, settings: Dict) -> Optional[int]:
+    """Sum of the nuclear charges minus CHARGE, None when an element is unknown.
+
+    CP2K counts valence electrons only, but every GTH core used here holds an even
+    number, so odd or even is the same for both.
+    """
+    numbers = [atomic_number(atom.element) for atom in cell.atoms]
+    if not numbers or None in numbers:
+        return None
+    return sum(numbers) - int(settings.get("charge", 0))
+
+
 # --------------------------------------------------------------------------
 # sections
 # --------------------------------------------------------------------------
@@ -193,7 +383,7 @@ def _run_type(settings: Dict) -> str:
 
 def build_global(settings: Dict) -> Section:
     section = Section("GLOBAL")
-    section.keyword("PROJECT", settings.get("project", "cp2k"))
+    section.keyword("PROJECT", _project_name(settings))
     section.keyword("RUN_TYPE", _run_type(settings))
     section.keyword("PRINT_LEVEL", settings.get("print_level", "MEDIUM"))
     return section
@@ -240,7 +430,7 @@ def build_poisson(settings: Dict) -> Optional[Section]:
     &POISSON, which defaults to XYZ. Without this section a "non-periodic"
     molecule still interacts with its periodic images.
     """
-    periodic = str(settings.get("periodic", "XYZ")).upper()
+    periodic = _periodic(settings)
     if periodic == "XYZ":
         return None
     if periodic not in PERIODICITY:
@@ -342,7 +532,7 @@ def build_xc(cell: Cell, settings: Dict) -> Section:
         else:
             pair.keyword("TYPE", "DFTD3(BJ)" if "BJ" in vdw else "DFTD3")
             pair.keyword("PARAMETER_FILE_NAME", "dftd3.dat")
-        pair.keyword("REFERENCE_FUNCTIONAL", _XC_KEYWORD.get(functional, "PBE"))
+        pair.keyword("REFERENCE_FUNCTIONAL", _VDW_REFERENCE.get(functional, "PBE"))
         pair.keyword("R_CUTOFF", 15.0)
     return xc
 
@@ -392,6 +582,9 @@ def build_subsys(cell: Cell, settings: Dict) -> Section:
 def build_force_eval(cell: Cell, settings: Dict) -> Section:
     force_eval = Section("FORCE_EVAL")
     force_eval.keyword("METHOD", "Quickstep")
+    if _run_type(settings) == "CELL_OPT":
+        # The default is NONE, and CELL_OPT stops without a stress tensor.
+        force_eval.keyword("STRESS_TENSOR", "ANALYTICAL")
     force_eval.add(build_dft(cell, settings))
     force_eval.add(build_subsys(cell, settings))
     if settings.get("print_forces", True):
@@ -399,7 +592,7 @@ def build_force_eval(cell: Cell, settings: Dict) -> Section:
     return force_eval
 
 
-def build_motion(settings: Dict) -> Optional[Section]:
+def build_motion(cell: Cell, settings: Dict) -> Optional[Section]:
     run_type = _run_type(settings)
     if run_type == "ENERGY_FORCE":
         return None
@@ -410,6 +603,10 @@ def build_motion(settings: Dict) -> Optional[Section]:
         optimiser.keyword("OPTIMIZER", "BFGS")
         optimiser.keyword("MAX_ITER", int(settings.get("max_iter", 200)))
         optimiser.keyword("MAX_FORCE", float(settings.get("max_force", 4.5e-4)))
+        if _keeps_vacuum(cell, settings):
+            # Z fixes the whole c vector, not its z component only: CP2K works with
+            # a along x and b in the xy plane, so the vacuum also stays for a tilted c.
+            optimiser.keyword("CONSTRAINT", "Z")
     elif run_type == "MD":
         md = motion.section("MD")
         md.keyword("ENSEMBLE", "NVT")
@@ -432,8 +629,13 @@ def build_input(cell: Cell, settings: Optional[Dict] = None) -> str:
     errors = input_errors(cell, settings)
     if errors:
         raise ValueError("\n".join(errors))
+    for key, _ in _POSITIVE_NUMBERS:
+        try:
+            settings[key] = parse_number(settings[key])
+        except ValueError:
+            settings.pop(key)  # not written for this run type, or input_errors had it
     blocks: List[Section] = [build_global(settings), build_force_eval(cell, settings)]
-    motion = build_motion(settings)
+    motion = build_motion(cell, settings)
     if motion is not None:
         blocks.append(motion)
     return "\n".join(str(block) for block in blocks) + "\n"
@@ -445,8 +647,7 @@ def build_preview(cell: Cell, settings: Optional[Dict] = None) -> str:
 
 def suggested_filename(settings: Optional[Dict] = None) -> str:
     settings = {**default_settings(), **(settings or {})}
-    project = str(settings.get("project") or "cp2k").strip() or "cp2k"
-    return f"{project}.inp"
+    return f"{_project_name(settings)}.inp"
 
 
 def kind_summary(cell: Cell, settings: Optional[Dict] = None) -> List[Tuple[str, str, str]]:
@@ -463,16 +664,54 @@ def kind_summary(cell: Cell, settings: Optional[Dict] = None) -> List[Tuple[str,
 
 
 def effective_mesh(cell: Cell, settings: Dict) -> Tuple[int, int, int]:
+    return _mesh_and_notes(cell, settings)[0]
+
+
+def _mesh_and_notes(cell: Cell, settings: Dict) -> Tuple[Tuple[int, int, int], List[str]]:
+    """The mesh that is written, and what was changed from the one asked for."""
     mode = settings.get("kpoint_mode", KPOINT_MODES[0])
     if mode == "Gamma point only":
-        return (1, 1, 1)
-    if mode == "Automatic (spacing)":
+        return (1, 1, 1), []
+    automatic = mode == "Automatic (spacing)"
+    if automatic:
         mesh = list(kpoint_mesh_from_density(cell, float(settings.get("kspacing", 0.03))))
     else:
         mesh = [max(1, int(value)) for value in settings.get("kmesh", [4, 4, 4])]
-    if looks_like_slab(cell) and settings.get("slab_kpoints_c1", True):
+    notes = []
+
+    periodic = _periodic(settings)
+    closed = [axis for axis in range(3) if "XYZ"[axis] not in periodic and mesh[axis] > 1]
+    if closed:
+        for axis in closed:
+            mesh[axis] = 1
+        notes.append(
+            f"PERIODIC {periodic}: one k-point is written along {_axis_names(closed)}, "
+            "where the cell is not periodic."
+        )
+    if mesh[2] > 1 and looks_like_slab(cell) and settings.get("slab_kpoints_c1", True):
+        notes.append(
+            f"The third k-point was set from {mesh[2]} to 1: the cell has "
+            f"{vacuum_gap(cell):.1f} A of empty space along c and is taken as a slab. For a "
+            "bulk crystal untick 'For a slab, force the third k-point to 1' (DFT tab)."
+        )
         mesh[2] = 1
-    return tuple(mesh)
+
+    # An even Monkhorst-Pack mesh is shifted off Gamma, which on these lattices is not
+    # symmetric: equivalent bonds come out different and give spurious forces.
+    even = [axis for axis in _hexagonal_axes(cell) if mesh[axis] % 2 == 0]
+    if even:
+        odd = [n + 1 if axis in even else n for axis, n in enumerate(mesh)]
+        before, after = (" x ".join(str(n) for n in values) for values in (mesh, odd))
+        reason = (
+            "On a lattice with a 60 or 120 degree angle an even Monkhorst-Pack mesh breaks the "
+            "symmetry of the crystal and can give spurious forces."
+        )
+        if automatic:
+            mesh = odd
+            notes.append(f"The automatic {before} k-point mesh was raised to {after}. {reason}")
+        else:
+            notes.append(f"{reason} Use {after} instead of {before}.")
+    return tuple(mesh), notes
 
 
 def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
@@ -481,26 +720,33 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
     # A broken structure outranks every keyword warning below it.
     messages: List[str] = list(structure_warnings(cell))
 
-    mesh = effective_mesh(cell, settings)
+    mesh, mesh_notes = _mesh_and_notes(cell, settings)
     uses_kpoints = max(mesh) > 1
-    is_ot = str(settings.get("scf_solver", SCF_SOLVERS[0])).startswith("OT")
+    is_ot = _uses_ot(settings)
 
     if uses_kpoints and is_ot:
         messages.append(
-            "k-points combined with the OT solver is not supported by every CP2K build — "
-            "switch to the diagonalisation solver if the run stops at the &KPOINTS section."
+            "k-points do not work with the OT solver: CP2K releases up to at least 2026.1 stop "
+            "with \"OT not possible with kpoint calculations\". Choose the diagonalisation solver."
+        )
+    messages.extend(mesh_notes)
+    if uses_kpoints and cell.source == "molecule":
+        messages.append(
+            f"A molecule in a vacuum box is sampled with a {mesh[0]} x {mesh[1]} x {mesh[2]} "
+            "k-point mesh; the Gamma point is enough and far cheaper."
         )
     if looks_like_slab(cell) and mesh[2] > 1:
         messages.append(
             "The slab is sampled along the vacuum direction; set the third k-point to 1."
         )
-    periodic = str(settings.get("periodic", "XYZ")).upper()
+    periodic = _periodic(settings)
     if cell.source == "molecule" and periodic == "XYZ":
         messages.append(
             "An isolated molecule is being treated as fully periodic — set PERIODIC to NONE, "
             "which also writes &POISSON PSOLVER MT, to remove the image interaction."
         )
-    if looks_like_slab(cell) and periodic == "XYZ":
+    # Not for CELL_OPT, which stops with PERIODIC XY.
+    if looks_like_slab(cell) and periodic == "XYZ" and _run_type(settings) != "CELL_OPT":
         messages.append(
             "For a charged or strongly polar slab consider PERIODIC XY, which writes &POISSON "
             "PSOLVER MT, so the vacuum is not periodic."
@@ -510,11 +756,35 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             "The Martyna-Tuckerman solver needs a box about twice the size of the charge "
             "density along every non-periodic direction — check the vacuum."
         )
+    elif len(periodic) == 1:
+        messages.append(
+            f"PERIODIC {periodic}: CP2K's ANALYTIC &POISSON solver does not decouple the images "
+            "across the vacuum, the electrostatics are practically those of PERIODIC XYZ. "
+            "Converge the result with the size of the box, above all for a polar wire."
+        )
     elif periodic != "XYZ":
         messages.append(
             f"PERIODIC {periodic} uses the ANALYTIC &POISSON solver; its slow convergence "
             "requires checking the vacuum and grid cutoffs."
         )
+
+    if periodic == "NONE" and not _is_orthorhombic(cell):
+        messages.append(
+            "The Martyna-Tuckerman solver assumes a rectangular box, so PERIODIC NONE in this "
+            "non-orthorhombic cell gives wrong electrostatics."
+        )
+    if cell.source in ("cif", "cif_viewer", "molecule_cell"):
+        cut = [
+            axis for axis in range(3)
+            if "XYZ"[axis] not in periodic and _gap_along(cell, axis) < _VACUUM
+        ]
+        if cut:
+            messages.append(
+                f"PERIODIC {periodic} cuts the crystal along {_axis_names(cut)}, where the cell "
+                "has no vacuum. Set PERIODIC to XYZ for a bulk crystal."
+            )
+    messages.extend(_cell_opt_warnings(cell, settings))
+    messages.extend(_data_file_warnings(cell, settings))
 
     cutoff = float(settings.get("cutoff", 400.0))
     rel_cutoff = float(settings.get("rel_cutoff", 60.0))
@@ -532,6 +802,7 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
             f"MULTIPLICITY {multiplicity} needs an unrestricted calculation — UKS is written "
             "automatically here, but check that it is what you intended."
         )
+    messages.extend(_spin_warnings(cell, settings))
     if int(settings.get("charge", 0)) != 0 and settings.get("periodic", "XYZ") != "NONE":
         messages.append(
             "A charged periodic cell is neutralised by a background charge; use &POISSON with "
@@ -565,9 +836,149 @@ def validate(cell: Cell, settings: Optional[Dict] = None) -> List[str]:
     return messages
 
 
+def _cell_opt_warnings(cell: Cell, settings: Dict) -> List[str]:
+    if _run_type(settings) != "CELL_OPT":
+        return []
+    periodic = _periodic(settings)
+    if periodic == "NONE" or _is_boxed_molecule(cell):
+        return [
+            "CELL_OPT also relaxes the box around a molecule, which has no physical meaning and "
+            "changes the vacuum. Use GEO_OPT."
+        ]
+    messages = []
+    if len(periodic) == 2:
+        messages.append(
+            f"CP2K releases up to at least 2026.1 stop a CELL_OPT with PERIODIC {periodic} "
+            "(\"Stress Tensor not tested for 2D systems\"). Use PERIODIC XYZ to relax a slab's cell."
+        )
+    if _keeps_vacuum(cell, settings):
+        messages.append(
+            f"CELL_OPT keeps the c vector (CONSTRAINT Z), because the cell has "
+            f"{vacuum_gap(cell):.1f} A of empty space along c and is taken as a slab. Delete "
+            "that line for a bulk crystal."
+        )
+    free = [axis for axis in _open_axes(cell) if axis < 2 and "XYZ"[axis] in periodic]
+    if free:
+        messages.append(
+            f"The vacuum along {_axis_names(free)} is free to change in CELL_OPT and may "
+            "collapse. Put it along c, which is then kept, or use GEO_OPT."
+        )
+    return messages
+
+
+def _data_file_warnings(cell: Cell, settings: Dict) -> List[str]:
+    """Elements CP2K's own data files have no basis set or potential for.
+
+    Nothing is said about another file: only the user knows what it holds.
+    """
+
+    def _file(key):
+        return str(settings.get(key, "")).replace("\\", "/").rsplit("/", 1)[-1].strip()
+
+    def _missing(covered):
+        return [
+            element for element, _ in sorted_by_species(cell)[1]
+            if element in SYMBOLS and element not in covered
+        ]
+
+    messages = []
+    basis = settings.get("basis_set", BASIS_SETS[0])
+    missing = _missing(_BASIS_ELEMENTS.get(basis, SYMBOLS))
+    if missing and _file("basis_file") == "BASIS_MOLOPT":
+        if set(missing) & _BASIS_ELEMENTS[BASIS_SETS[0]]:
+            hint = f"{BASIS_SETS[0]} exists for H to Rn except La to Lu."
+        else:
+            hint = "No basis set offered here has them: edit &KIND and name a file that does."
+        messages.append(
+            f"BASIS_MOLOPT has no {basis} for {', '.join(missing)}, so CP2K will stop. {hint}"
+        )
+    potential = _POTENTIAL_BY_FUNCTIONAL.get(settings.get("functional", "PBE"), "GTH-PBE")
+    missing = _missing(_POTENTIAL_ELEMENTS[potential])
+    if missing and _file("potential_file") in ("GTH_POTENTIALS", "POTENTIAL"):
+        if set(missing) & _H_TO_RN:
+            hint = "GTH-PBE exists for H to Rn: use PBE, or write GTH-PBE for them in &KIND."
+        else:
+            hint = "No potential offered here has them."
+        messages.append(
+            f"{_file('potential_file')} has no {potential} for {', '.join(missing)}, so CP2K "
+            f"will stop. {hint}"
+        )
+    return messages
+
+
+def _spin_warnings(cell: Cell, settings: Dict) -> List[str]:
+    messages = []
+    multiplicity = int(settings.get("multiplicity", 1))
+    unrestricted = bool(settings.get("uks")) or multiplicity > 1
+    is_ot = _uses_ot(settings)
+    electrons = _electrons(cell, settings)
+    if electrons is not None:
+        parity, needed = ("odd", "even") if electrons % 2 else ("even", "odd")
+        if unrestricted and (electrons + multiplicity) % 2 == 0:
+            messages.append(
+                f"The number of electrons is {parity}, so MULTIPLICITY {multiplicity} is "
+                f"impossible and CP2K will stop: it must be {needed}. Check CHARGE too."
+            )
+        elif not unrestricted and electrons % 2 and is_ot:
+            messages.append(
+                "The number of electrons is odd, so CP2K will stop without UKS. Set an even "
+                "MULTIPLICITY (2 for one unpaired electron), choose the smearing solver for a "
+                "metal, or check CHARGE."
+            )
+    if multiplicity > 1 and not is_ot:
+        messages.append(
+            f"With smearing, MULTIPLICITY {multiplicity} is only the start of the SCF and is not "
+            f"kept. To keep it add FIXED_MAGNETIC_MOMENT {multiplicity - 1} to &SMEAR by hand."
+        )
+    magnetic = [e for e, _ in sorted_by_species(cell)[1] if e in _MAGNETIC]
+    if settings.get("uks") and multiplicity == 1 and magnetic:
+        messages.append(
+            f"UKS with MULTIPLICITY 1 starts {', '.join(magnetic)} without a magnetic moment and "
+            "will probably stay there. Set a multiplicity or add MAGNETIZATION to &KIND by hand."
+        )
+    return messages
+
+
 def input_errors(cell: Cell, settings: Dict) -> List[str]:
     """Configurations this writer cannot turn into a runnable input."""
     errors = []
+    for key, keyword in _POSITIVE_NUMBERS:
+        if key == "max_force" and _run_type(settings) not in ("GEO_OPT", "CELL_OPT"):
+            continue  # not written
+        value = settings.get(key, 1.0)
+        try:
+            valid = 0.0 < parse_number(value) < math.inf
+        except ValueError:
+            valid = False
+        if not valid:
+            errors.append(f"{keyword} must be a positive number such as 1.0E-6, not '{value}'.")
+
+    periodic = _periodic(settings)
+    if len(periodic) == 1:
+        if not _is_orthorhombic(cell):
+            errors.append(
+                f"CP2K stops for PERIODIC {periodic} unless the cell is orthorhombic, with a, b "
+                "and c along x, y and z."
+            )
+        if _run_type(settings) == "CELL_OPT":
+            errors.append(
+                f"CP2K has no stress tensor for PERIODIC {periodic}, so CELL_OPT stops. Use "
+                "GEO_OPT, or PERIODIC XYZ."
+            )
+
+    vdw = str(settings.get("vdw") or "None")
+    if vdw != "None":
+        functional = settings.get("functional", "PBE")
+        if _VDW_REFERENCE.get(functional, "PBE") is None:
+            errors.append(
+                f"CP2K has no {vdw} parameters for {functional} and stops. Set Dispersion to "
+                "None or choose another functional."
+            )
+        heavy = [e for e, _ in sorted_by_species(cell)[1] if (atomic_number(e) or 0) > 54]
+        if vdw == "DFT-D2" and heavy:
+            errors.append(
+                f"DFT-D2 has no parameters beyond Xe ({', '.join(heavy)}). Use DFT-D3 instead."
+            )
     if max(effective_mesh(cell, settings)) > 1 and hf_fraction(settings) > 0:
         errors.append("This generator's direct HFX setup requires Gamma sampling; k-point HFX needs an RI-HFX configuration.")
     if not str(settings.get("scf_solver", SCF_SOLVERS[0])).startswith("OT") and int(settings.get("added_mos", 20)) == 0:

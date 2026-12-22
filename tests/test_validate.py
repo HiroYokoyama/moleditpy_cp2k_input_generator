@@ -52,7 +52,9 @@ def joined(messages):
 
 
 def test_no_warnings_for_a_sane_bulk_run(bulk_cell):
-    assert writer.validate(bulk_cell, {"periodic": "XYZ"}) == []
+    # One Cu atom has an odd number of electrons: OT without UKS stops there.
+    settings = {"periodic": "XYZ", "scf_solver": writer.SCF_SOLVERS[1]}
+    assert writer.validate(bulk_cell, settings) == []
 
 
 def test_kpoints_with_ot_is_flagged(bulk_cell):

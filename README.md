@@ -23,28 +23,45 @@ with a live preview of the complete input before you save.
 - Slabs are built by the separate [Slab Builder](https://github.com/HiroYokoyama/moleditpy_slab_builder) plugin,
   which writes a CIF this plugin reads back
 - **Run types** — `ENERGY_FORCE`, `GEO_OPT`, `CELL_OPT` and `MD`, with `&MOTION`
-  written only when the run type needs it
+  written only when the run type needs it. `CELL_OPT` keeps the c vector of a slab
+  (`CONSTRAINT Z`), so that its vacuum stays
 - **&DFT** — MOLOPT basis sets and matching GTH potentials per `&KIND`, charge and
   multiplicity (UKS forced when needed), `&MGRID` cutoffs, `&QS EPS_DEFAULT`,
   XC functional (PBE / BLYP / BP / PADE / PBE0 / B3LYP) and DFT-D2/D3/D3(BJ)
-  dispersion via `&PAIR_POTENTIAL`
+  dispersion via `&PAIR_POTENTIAL` (not with PADE; D2 up to Xe only)
 - **Two SCF strategies** — `&OT` with `&OUTER_SCF` for insulators and molecules,
   or diagonalisation with Fermi-Dirac `&SMEAR`, `ADDED_MOS` and Broyden mixing for
   metals (OT cannot handle fractional occupations)
 - **&KPOINTS** — Gamma-only (section omitted), a Monkhorst-Pack mesh, or a mesh
-  derived from a target reciprocal-space spacing
+  derived from a target reciprocal-space spacing. On a hexagonal or primitive fcc
+  lattice the automatic mesh is raised to odd divisions, because CP2K shifts an even
+  Monkhorst-Pack mesh off Gamma, which breaks the symmetry there. One k-point is
+  written along a direction that is not periodic, and along the vacuum of a slab
+  (a check box turns the latter off)
 - **&SUBSYS** — `&CELL` vectors with configurable `PERIODIC`, `&COORD` as scaled or
   cartesian coordinates, and one `&KIND` per element
 
-The `&KIND` potential follows the functional (`GTH-PBE`, `GTH-BLYP`, `GTH-PADE`).
+The `&KIND` potential follows the functional (`GTH-PBE`, `GTH-BLYP`, `GTH-BP`, `GTH-PADE`).
 These are the functional aliases from `GTH_POTENTIALS`, which resolve to the right
-valence for every element — no per-element `-qN` guessing.
+valence without per-element `-qN` guessing. Not every set exists for every element, and
+the dialog warns when CP2K's own data files lack one:
+
+| Set | Elements |
+|---|---|
+| `DZVP-MOLOPT-SR-GTH`, `SZV-MOLOPT-SR-GTH` | H to Rn except La to Lu |
+| `DZVP-`, `TZVP-`, `TZV2P-MOLOPT-GTH` | H C N O F Si P S Cl |
+| `GTH-PBE`, `GTH-PADE` | H to Rn |
+| `GTH-BLYP` | H to Kr, Sr Y Zr Mo Ru Rh Pd Ag In Sb Te I Ba Ce Gd W Au Bi |
+| `GTH-BP` | H to Kr, Zr Ru Te Cs |
 
 - **Checks** — a warning strip flags the classic mistakes: a molecule sampled
-  with a dense k-mesh, k-points across a slab's vacuum, too little vacuum,
-  cut-offs that are too low, a relaxation with zero steps, and charged cells
+  with a k-mesh, k-points across a slab's vacuum, k-points with the OT solver, an even
+  mesh on a hexagonal lattice, a crystal cut by `PERIODIC`, cut-offs that are too low,
+  a charge or multiplicity that does not fit the electrons or the molecule, and charged
+  cells. Settings that CP2K cannot run at all disable *Save*
 
-- **Charge and multiplicity** can be read straight from the molecule
+- **Charge and multiplicity** can be read straight from the molecule, for every copy of
+  it in a supercell (unpaired electrons of the copies are taken as parallel)
 
 ## Install
 
