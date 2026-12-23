@@ -5,7 +5,7 @@ import os
 from .writer import default_settings
 
 PLUGIN_NAME = "CP2K Input Generator"
-PLUGIN_VERSION = "0.14.1"
+PLUGIN_VERSION = "0.14.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Generate CP2K Quickstep inputs from the current molecule (in a vacuum box) "
@@ -25,7 +25,7 @@ from . import main_dialog
 from .structure_panel import find_cif_viewer_widget
 
 _context = None
-_dialog_opened = False
+_dialog_opened = False  # or settings were loaded: there is something to save
 
 
 def get_default_settings():
@@ -106,15 +106,24 @@ def initialize(context):
         return {"settings": dict(current_settings)}
 
     def load_state(data):
+        global _dialog_opened
         if not isinstance(data, dict):
             return
         saved = data.get("settings")
         if isinstance(saved, dict):
-            current_settings.update(saved)
+            # From the defaults: a key an older project lacks must not keep the value
+            # of the project opened before.
+            current_settings.clear()
+            current_settings.update({**get_default_settings(), **saved})
+            _dialog_opened = True
             dlg = context.get_window(WINDOW_ID)
             if dlg is not None:
                 try:
-                    dlg.apply_settings(current_settings)
+                    # A closed dialog stays registered. It must not draw its old
+                    # molecule into the project being opened.
+                    if dlg.isVisible():
+                        dlg.forget_molecule()
+                        dlg.apply_settings(current_settings)
                 except Exception as exc:  # pragma: no cover - host API guard
                     logging.warning("%s: could not apply loaded state: %s", PLUGIN_NAME, exc)
 
@@ -122,7 +131,12 @@ def initialize(context):
         global _dialog_opened
         dlg = context.get_window(WINDOW_ID)
         if dlg is not None and dlg.isVisible():
-            # Leave an open dialog alone: the user may still be editing.
+            # An open dialog keeps its settings: the user may still be editing.
+            # The molecule belonged to the document that was closed.
+            try:
+                dlg.forget_molecule()
+            except Exception as exc:  # pragma: no cover - host API guard
+                logging.warning("%s: could not reset the dialog: %s", PLUGIN_NAME, exc)
             return
         current_settings.clear()
         current_settings.update(get_default_settings())
